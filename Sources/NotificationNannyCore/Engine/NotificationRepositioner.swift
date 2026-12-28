@@ -279,8 +279,6 @@ package final class NotificationRepositioner: ObservableObject {
         nativePiles.removeAll()
         followTimer?.cancel()
         followTimer = nil
-        closedBannerIDs.removeAll()
-        expiredBannerIDs.removeAll()
         unreadableBannerSweeps.removeAll()
         loggedSkippedKeys.removeAll()
         resolver.invalidateAll()
@@ -644,16 +642,14 @@ package final class NotificationRepositioner: ObservableObject {
         sweepBanners = [:]
         defer { sweepBanners = nil }
         playSounds(in: windows)
-        if !dismissTimers.armedIDs.isEmpty || !closedBannerIDs.isEmpty || !expiredBannerIDs.isEmpty
-            || !unreadableBannerSweeps.isEmpty
+        if !dismissTimers.armedIDs.isEmpty || !unreadableBannerSweeps.isEmpty
             || !bannerFirstSeen.isEmpty || !stackPresses.isEmpty {
             let refs = windows.flatMap { banners(in: $0) }
             let present = Set(refs.compactMap(\.id))
-            dismissTimers.prune(keeping: present)
-            closedBannerIDs.formIntersection(present)
-            expiredBannerIDs.formIntersection(present)
-            // Keep hidden stack members' first seen times so expansion cannot reorder the pile.
+            // Keep hidden stack members' timers and first seen times so expansion can neither restart
+            // nor reorder the pile.
             if !refs.contains(where: \.isCollapsedStack) {
+                dismissTimers.prune(keeping: present)
                 bannerFirstSeen = bannerFirstSeen.filter { present.contains($0.key) }
                 bannerAppNames = bannerAppNames.filter { present.contains($0.key) }
                 bannerWidthsRead.formIntersection(present)
@@ -815,10 +811,8 @@ package final class NotificationRepositioner: ObservableObject {
     }
     /// Custom overlays per NC window, top to bottom; see `syncCustomPile`.
     private var customPiles: [CFHashCode: [PileSlot]] = [:]
-    /// Do not recreate overlays for closed banners while macOS finishes removing their AX elements.
-    private var closedBannerIDs: Set<String> = []
-    /// Expired banners stay in Notification Center but have no visible overlay.
-    private var expiredBannerIDs: Set<String> = []
+    /// Closed banners, and expired ones that stay in Notification Center, have no visible overlay.
+    private var hiddenBanners = HiddenBanners()
     /// When each banner was first seen (system uptime), for ordering a custom pile.
     private var bannerFirstSeen: [String: Double] = [:]
     /// Failed content reads before falling back to a plain overlay.
@@ -1639,8 +1633,8 @@ package final class NotificationRepositioner: ObservableObject {
 
     /// Hide an expired banner without removing its notification from Notification Center.
     private func expireBanner(id: String) {
-        guard !expiredBannerIDs.contains(id) else { return }
-        expiredBannerIDs.insert(id)
+        guard !hiddenBanners.contains(id) else { return }
+        hiddenBanners.insert(id)
         logger.log("Auto-dismiss: banner off screen, kept in Notification Center", tag: "Banner")
         repositionVisibleWindows()
     }
@@ -1648,31 +1642,47 @@ package final class NotificationRepositioner: ObservableObject {
     /// Only park the shared host once all its banners have expired.
     private func allExpired(_ window: AXUIElement) -> Bool {
         let ids = banners(in: window).compactMap(\.id)
-        return !ids.isEmpty && ids.allSatisfy { expiredBannerIDs.contains($0) || closedBannerIDs.contains($0) }
+        return !ids.isEmpty && ids.allSatisfy(hiddenBanners.contains)
+    }
+
+    private nonisolated static let closeQueue = DispatchQueue(label: "com.notificationnanny.banner-close", qos: .userInitiated)
+
+    /// Close off the main thread: a slow Notification Center would freeze the overlay's exit.
+    private func closeInBackground(id: String, element: AXUIElement, reason: String) {
+        hiddenBanners.insert(id)
+        let close = NCActionNames.close, clearAll = NCActionNames.clearAll
+        Self.closeQueue.async {
+            // The element is stale once macOS recreates the window; look it up again then.
+            let closed = element.identifier == id
+                && (element.performCustomAction(namedAnyOf: close) || element.performCustomAction(namedAnyOf: clearAll))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if closed {
+                    self.logger.log("\(reason) — closed the banner", tag: "Banner")
+                } else {
+                    self.closeBanner(id: id, reason: reason)
+                }
+            }
+        }
     }
 
     /// Close a banner or clear its collapsed stack without moving the shared host.
-    /// Returns false only if a live banner offers no close action; an absent banner counts as
-    /// closed.
-    @discardableResult
-    private func closeBanner(id: String, reason: String) -> Bool {
-        guard let ncApp else { return false }
+    private func closeBanner(id: String, reason: String) {
+        guard let ncApp else { return }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return false }
+              let windows = value as? [AXUIElement] else { return }
         for window in windows {
             for banner in resolver.findBannerElements(in: window) where banner.identifier == id {
                 // Collapsed stacks offer Clear All instead of Close; accept every system
                 // translation.
                 let closed = banner.performCustomAction(namedAnyOf: NCActionNames.close)
                     || banner.performCustomAction(namedAnyOf: NCActionNames.clearAll)
-                if closed { closedBannerIDs.insert(id) }
                 logger.log("\(reason) — \(closed ? "closed the banner" : "banner has no Close action")",
                            level: closed ? .info : .warn, tag: "Banner")
-                return closed
+                return
             }
         }
-        return true
     }
 
     // MARK: Custom pile
@@ -1821,7 +1831,7 @@ package final class NotificationRepositioner: ObservableObject {
         }
         let now = ProcessInfo.processInfo.systemUptime
         let items: [Item] = banners(in: window).compactMap { ref in
-            guard let id = ref.id, !closedBannerIDs.contains(id), !expiredBannerIDs.contains(id) else { return nil }
+            guard let id = ref.id, !hiddenBanners.contains(id) else { return nil }
             let el = ref.element
             let description = el.stringAttribute("AXAttributedDescription") ?? ""
             let isTest = testGroupID != nil && pendingTestTitle.map { description.contains($0) } == true
@@ -2010,7 +2020,7 @@ package final class NotificationRepositioner: ObservableObject {
             autoDismissSeconds: settings.autoDismissSeconds,
             animation: animation,
             onOpen: { [weak self] in self?.handleBannerTap(appName: tapName, bannerElement: element) },
-            onUnderlyingDismiss: { [weak self] in self?.closeBanner(id: id, reason: "Custom banner dismissed") },
+            onUnderlyingDismiss: { [weak self] in self?.closeInBackground(id: id, element: element, reason: "Custom banner dismissed") },
             onExpire: { [weak self] in self?.expireBanner(id: id) },
             onAction: { [weak self] name in self?.performBannerAction(name, id: id) },
             onDetails: { [weak self] in self?.toggleBannerDetails(id: id) },

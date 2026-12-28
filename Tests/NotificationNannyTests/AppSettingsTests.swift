@@ -14,6 +14,26 @@ struct AppSettingsTests {
         return (AppSettings(defaults: ud, knownAppsFileURL: tempURL), name)
     }
 
+    @Test func placement_followsTheChosenDisplayOnlyWhileItIsUnplugged() throws {
+        let screen = try #require(NSScreen.main)
+        let saved = ScreenPlacement(position: .topCenter, xOffset: 10, yOffset: 5)
+        func settings(target: String) throws -> AppSettings {
+            let name = "NotificationNannyTests_\(UUID().uuidString)"
+            let ud = UserDefaults(suiteName: name)!
+            ud.set(99, forKey: "targetDisplayID")
+            ud.set(target, forKey: "targetDisplayUUID")
+            ud.set(try JSONEncoder().encode(["unplugged": saved]), forKey: "placementsByDisplayID")
+            let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).json")
+            return AppSettings(defaults: ud, knownAppsFileURL: tempURL)
+        }
+        #expect(try settings(target: "unplugged").placement(for: screen) == saved)
+        #expect(try settings(target: screen.stableDisplayKey).placement(for: screen) == .default)
+
+        let own = try settings(target: "unplugged")
+        own.setPlacement(ScreenPlacement(position: .bottomLeft, xOffset: 0, yOffset: 0), for: screen)
+        #expect(own.placement(for: screen).position == .bottomLeft)
+    }
+
     @Test func addGroup_appendsGroup() {
         let (s, _) = makeSettings()
         let id = s.addGroup(name: "Work")

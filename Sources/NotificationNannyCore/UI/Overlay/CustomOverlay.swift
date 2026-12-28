@@ -959,8 +959,9 @@ final class CustomBannerManager {
     }
 
     private func dismissFromUser(key: CFHashCode) {
-        active[key]?.onUnderlyingDismiss?()
+        let onUnderlyingDismiss = active[key]?.onUnderlyingDismiss
         dismiss(key: key)
+        onUnderlyingDismiss?()
     }
 
     /// Expire only the overlay; closing the notification would also remove it from Notification

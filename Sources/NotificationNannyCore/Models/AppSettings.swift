@@ -545,7 +545,15 @@ package final class AppSettings: ObservableObject {
     }
 
     func placement(for screen: NSScreen) -> ScreenPlacement {
-        placements[screen.stableDisplayKey] ?? placements[String(screen.displayID)] ?? .default
+        placements[screen.stableDisplayKey] ?? placements[String(screen.displayID)]
+            ?? disconnectedTargetPlacement ?? .default
+    }
+
+    /// The chosen display's placement while it is unplugged, so banners keep their corner elsewhere.
+    private var disconnectedTargetPlacement: ScreenPlacement? {
+        guard targetDisplayID != 0, let key = defaults.string(forKey: Key.targetDisplayUUID),
+              !NSScreen.screens.contains(where: { $0.stableDisplayKey == key }) else { return nil }
+        return placements[key]
     }
 
     func setPlacement(_ placement: ScreenPlacement, for screen: NSScreen) {

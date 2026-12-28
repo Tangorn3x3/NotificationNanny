@@ -168,7 +168,7 @@ final class NCPanelTakeover: ObservableObject {
     /// Reopening during the native close animation can change AXExpanded without another
     /// layout/focus event. Confirm clock transitions even when AX sends no opening event.
     private func clockWasPressed(on screen: NSScreen, opening: Bool) {
-        if opening { showEarly(on: screen) } else if earlyShown { cancelEarly() }
+        if opening { showEarly(on: preferredScreen() ?? screen) } else if earlyShown { cancelEarly() }
         clockSequence += 1
         let sequence = clockSequence
         clockScreen = screen
