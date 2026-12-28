@@ -21,7 +21,16 @@ struct BannerOverlayHeightTests {
 
     @Test func nativeHeightNearTheContent_isKept() {
         #expect(NotificationRepositioner.overlayHeight(reading: 96, contentHeight: 90) == 96)
-        #expect(NotificationRepositioner.overlayHeight(reading: 80, contentHeight: 90) == 80)
+    }
+
+    /// macOS cuts a long title to fewer lines than the card draws.
+    @Test func nativeHeightBelowTheContent_growsToTheContent() {
+        let alarm = BannerContent(appName: "Telegram", title: "Apps Monitoring (Example Alarms) → example_user_name",
+                                  subtitle: "Example", body: "FIRED example-service\n\nExample trap: a burst of events",
+                                  appIcon: nil)
+        let height = BannerCard.fittingHeight(of: alarm, width: 344)
+        #expect(height > 107)
+        #expect(NotificationRepositioner.overlayHeight(reading: 107, contentHeight: height) == height)
     }
 
     @Test func nativeHeightFarBeyondTheContent_fallsBackToTheContent() {

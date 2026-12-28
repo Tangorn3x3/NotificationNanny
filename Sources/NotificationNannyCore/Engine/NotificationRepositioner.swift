@@ -1759,12 +1759,12 @@ package final class NotificationRepositioner: ObservableObject {
 
     /// Follow the native banner's height unless it is taller than anything the overlay can draw.
     /// Edge banners can report AX heights several times their content, up to the full screen, which
-    /// would render as mostly empty tint.
+    /// would render as mostly empty tint. A shorter reading would let the text overlap the next banner.
     static func overlayHeight(reading: CGFloat, contentHeight: CGFloat?) -> CGFloat {
         guard let contentHeight, contentHeight > 0 else {
             return reading > 0 && reading <= maxBannerHeight ? reading : bannerSize.height
         }
-        return reading > 0 && reading <= contentHeight + overlayHeightSlack ? reading : contentHeight
+        return reading >= contentHeight && reading <= contentHeight + overlayHeightSlack ? reading : contentHeight
     }
 
     private func overlayContentHeight(for id: String, content: BannerContent, width: CGFloat) -> CGFloat {
