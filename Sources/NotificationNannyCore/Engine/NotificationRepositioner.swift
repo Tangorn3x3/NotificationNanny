@@ -633,7 +633,8 @@ package final class NotificationRepositioner: ObservableObject {
     @discardableResult
     private func repositionVisibleWindows() -> Bool {
         guard placingFromSettings || ProcessInfo.processInfo.systemUptime >= sweepsHeldUntil else { return false }
-        guard !panelTakeover.isMoving else { return false }   // its onEnd sweeps
+        // The panel owns the banners' window until its onEnd, and a sweep would stall its slide.
+        guard !panelTakeover.isActive, !panelTakeover.isMoving else { return false }
         guard sweepIfNotificationCenterAnswers() else { return false }
         let started = DispatchTime.now().uptimeNanoseconds
         sweepStarted = started

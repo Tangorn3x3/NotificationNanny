@@ -124,6 +124,7 @@ final class CustomNCPanelController {
             else { return }
             takeover.showMenu(for: row, withAppActions: true, at: point, trailing: false)
         }
+        host.wantsLayer = true
         window.contentView = host
         if ProcessInfo.processInfo.environment["NN_TIMING"] == "1" {
             NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak window] event in
@@ -142,7 +143,11 @@ final class CustomNCPanelController {
         window.contentView?.layoutSubtreeIfNeeded()
         layout()
         window.alphaValue = 1
+        let slides = Self.slides(options)
+        if slides { slide(in: true) }
         window.orderFrontRegardless()
+        // Hand the slide to the window server before anything else occupies this thread.
+        if slides { CATransaction.flush() }
         if ProcessInfo.processInfo.environment["NN_TIMING"] == "1" {
             FileHandle.standardError.write(Data("[panel window] shown uptime \(ProcessInfo.processInfo.systemUptime)\n".utf8))
         }
@@ -159,10 +164,38 @@ final class CustomNCPanelController {
         let generation = visibilityGeneration
         guard window.isVisible else { return }
         presentation.shown = false
+        if Self.slides(options) { slide(in: false) }
         DispatchQueue.main.asyncAfter(deadline: .now() + outro + 0.05) { [weak self] in
             guard let self, self.visibilityGeneration == generation, !self.presentation.shown else { return }
             self.window.orderOut(nil)
+            self.window.contentView?.layer?.removeAnimation(forKey: Self.slideKey)
         }
+    }
+
+    private static let slideKey = "panelSlide"
+
+    /// The default animation at a screen edge; others are drawn by PanelMotion.
+    static func slides(_ o: NCPanelOptions) -> Bool { o.animation == .default && o.side != .center }
+
+    /// Slide past the screen edge on the layer, which the window server moves without this thread:
+    /// reading Notification Center meanwhile cannot make it stutter.
+    private func slide(in entering: Bool) {
+        guard let layer = window.contentView?.layer else { return }
+        let path = "transform.translation.x"
+        let away = Self.width(options) * (options.side == .left ? -1 : 1)
+        // Turn around from where an unfinished slide is.
+        let current = layer.animation(forKey: Self.slideKey) == nil
+            ? nil : layer.presentation()?.value(forKeyPath: path) as? CGFloat
+        let motion = CABasicAnimation(keyPath: path)
+        motion.fromValue = current ?? (entering ? away : 0)
+        motion.toValue = entering ? 0 : away
+        motion.duration = entering ? 0.35 : 0.25
+        motion.timingFunction = entering ? CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+            : CAMediaTimingFunction(name: .easeIn)
+        // Stay away until the window is ordered out.
+        motion.isRemovedOnCompletion = entering
+        motion.fillMode = .both
+        layer.add(motion, forKey: Self.slideKey)
     }
 
     var maxHeight: CGFloat {
@@ -313,7 +346,7 @@ struct CustomNCPanelView: View {
         let height = max(listHeight, min(menuBottom, maxHeight), 1)
         return ZStack(alignment: .topLeading) {
             list(o)
-                .modifier(PanelMotion(shown: presentation.shown, animation: o.animation, side: o.side, width: width))
+                .modifier(PanelMotion(shown: presentation.shown || CustomNCPanelController.slides(o), animation: o.animation, side: o.side))
             if let menu = takeover.menu {
                 menuLayer(menu, width: width, height: height)
             }
@@ -468,19 +501,13 @@ private struct PanelMotion: ViewModifier {
     let shown: Bool
     let animation: BannerAnimation
     let side: NCPanelSide
-    let width: CGFloat
 
     /// A banner stops partway and fades; the panel has no such fade, so it would freeze there and
-    /// vanish. The default slide leaves the screen instead, and other opaque ones fade.
+    /// vanish. Fade it here.
     private var hidden: BannerAnimation.Transform {
         var t = animation.hidden
-        if animation == .default, side != .center { t.x = width } else { t.opacity = 0 }
+        t.opacity = 0
         return t
-    }
-
-    private var motion: Animation {
-        guard animation == .default else { return shown ? animation.intro : animation.outro }
-        return shown ? .spring(response: 0.4, dampingFraction: 1) : .easeIn(duration: 0.25)
     }
 
     func body(content: Content) -> some View {
@@ -499,7 +526,7 @@ private struct PanelMotion: ViewModifier {
             .scaleEffect(t.scale, anchor: anchor)
             .rotationEffect(.degrees(side == .left ? -t.rotation : t.rotation))
             .offset(x: x, y: y)
-            .animation(motion, value: shown)
+            .animation(shown ? animation.intro : animation.outro, value: shown)
     }
 }
 
