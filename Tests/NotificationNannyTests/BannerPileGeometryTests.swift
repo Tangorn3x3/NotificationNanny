@@ -3,6 +3,21 @@ import Foundation
 import Testing
 @testable import NotificationNannyCore
 
+@Suite("Pile slots") @MainActor
+struct PileSlotTests {
+    /// Closing a banner moves the ones below up by its height and gap; the ones above stay.
+    @Test func removingASlot_closesItsGap() throws {
+        let screen = try #require(NSScreen.main)
+        let top = ScreenPlacement(position: .topCenter, xOffset: 0, yOffset: 0)
+        let a = CGSize(width: 344, height: 58), b = CGSize(width: 344, height: 90), c = CGSize(width: 344, height: 74)
+        let before = NotificationRepositioner.slotOrigins(sizes: [a, b, c], placement: top, screen: screen)
+        let after = NotificationRepositioner.slotOrigins(sizes: [a, c], placement: top, screen: screen)
+        #expect(after[0] == before[0])
+        #expect(after[1] == before[1])
+        #expect(before[2].y - after[1].y == b.height + 8)
+    }
+}
+
 @Suite("Banner pile geometry") @MainActor
 struct BannerPileGeometryTests {
 

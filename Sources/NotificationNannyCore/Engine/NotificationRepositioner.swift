@@ -613,9 +613,26 @@ package final class NotificationRepositioner: ObservableObject {
         }
     }
 
+    private var sweepsHeldUntil: Double = 0
+    private var heldSweep: DispatchWorkItem?
+
+    /// Sweeps read every banner on the main thread, which would stutter overlays in motion; run one
+    /// once they rest.
+    private func holdSweeps(for duration: Double) {
+        sweepsHeldUntil = ProcessInfo.processInfo.systemUptime + duration
+        heldSweep?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.sweepsHeldUntil = 0
+            self?.repositionVisibleWindows()
+        }
+        heldSweep = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
+    }
+
     /// Returns whether any window had something to place.
     @discardableResult
     private func repositionVisibleWindows() -> Bool {
+        guard placingFromSettings || ProcessInfo.processInfo.systemUptime >= sweepsHeldUntil else { return false }
         guard sweepIfNotificationCenterAnswers() else { return false }
         let started = DispatchTime.now().uptimeNanoseconds
         sweepStarted = started
@@ -1636,7 +1653,7 @@ package final class NotificationRepositioner: ObservableObject {
         guard !hiddenBanners.contains(id) else { return }
         hiddenBanners.insert(id)
         logger.log("Auto-dismiss: banner off screen, kept in Notification Center", tag: "Banner")
-        repositionVisibleWindows()
+        if !leavePile(id) { repositionVisibleWindows() }
     }
 
     /// Only park the shared host once all its banners have expired.
@@ -1650,6 +1667,7 @@ package final class NotificationRepositioner: ObservableObject {
     /// Close off the main thread: a slow Notification Center would freeze the overlay's exit.
     private func closeInBackground(id: String, element: AXUIElement, reason: String) {
         hiddenBanners.insert(id)
+        leavePile(id)
         let close = NCActionNames.close, clearAll = NCActionNames.clearAll
         Self.closeQueue.async {
             // The element is stale once macOS recreates the window; look it up again then.
@@ -1689,6 +1707,52 @@ package final class NotificationRepositioner: ObservableObject {
 
     /// Gap between overlays in a custom pile, before scale.
     private static let pileGap: CGFloat = 8
+
+    /// Play a hidden banner's exit, then close its gap from the known slots instead of waiting for
+    /// macOS to remove the native banner. Returns false without an overlay slot.
+    @discardableResult
+    private func leavePile(_ id: String) -> Bool {
+        guard let slot = customPiles.values.joined().first(where: { $0.id == id }) else { return false }
+        customBannerManager.dismiss(key: overlayKey(id))
+        let outro = max(0, slot.exit - Self.overlayFadeOut)
+        holdSweeps(for: outro + CustomBannerManager.maxGlideDuration + 0.05)
+        DispatchQueue.main.asyncAfter(deadline: .now() + outro) { [weak self] in self?.closeGap(of: id) }
+        return true
+    }
+
+    private func closeGap(of id: String) {
+        for (key, slots) in customPiles {
+            guard let anchor = slots.first(where: { $0.id == id })?.anchor else { continue }
+            let left = slots.filter { $0.id != id }
+            customPiles[key] = left
+            let pile = left.filter { $0.anchor == anchor }
+            let origins = Self.slotOrigins(sizes: pile.map(\.size), placement: anchor.placement, screen: anchor.screen)
+            for (slot, origin) in zip(pile, origins) {
+                customBannerManager.move(key: overlayKey(slot.id), axTopLeft: origin,
+                                         width: slot.size.width, height: slot.size.height, glide: true)
+            }
+        }
+    }
+
+    /// Top left of each overlay, top to bottom, with the pile placed as one block.
+    static func slotOrigins(sizes: [CGSize], placement: ScreenPlacement, screen: NSScreen) -> [CGPoint] {
+        let pile = CGSize(width: sizes.map(\.width).max() ?? 0,
+                          height: sizes.map(\.height).reduce(0, +) + pileGap * CGFloat(max(0, sizes.count - 1)))
+        let origin = placement.position.axStackOrigin(
+            stackSize: pile, screen: screen,
+            xOffset: CGFloat(placement.xOffset), yOffset: CGFloat(placement.yOffset))
+        var y = origin.y
+        return sizes.map { size in
+            let x: CGFloat
+            switch placement.position {
+            case .topRight, .middleRight, .bottomRight:    x = origin.x + pile.width - size.width
+            case .topCenter, .middleCenter, .bottomCenter: x = origin.x + (pile.width - size.width) / 2
+            default:                                        x = origin.x
+            }
+            defer { y += size.height + pileGap }
+            return CGPoint(x: x, y: y)
+        }
+    }
 
     /// Move new windows and settings edits immediately; followPile handles vertical motion of
     /// existing piles.
@@ -1906,7 +1970,6 @@ package final class NotificationRepositioner: ObservableObject {
             if let item = live[id] { return CGSize(width: item.size.width * scale(item), height: item.size.height * scale(item)) }
             return slots[id]?.size ?? .zero
         }
-        let gap = Self.pileGap
         // Save positions for arrival collision checks before moving overlays.
         let framesBefore = Dictionary(items.compactMap { item in
             customBannerManager.frame(key: overlayKey(item.id)).map { (item.id, $0) }
@@ -1915,24 +1978,9 @@ package final class NotificationRepositioner: ObservableObject {
         var arrivals: [(id: String, item: Item, topLeft: CGPoint, size: CGSize)] = []
         for (anchor, order) in piles {
             let sizes = order.map(size(of:))
-            let pile = CGSize(width: sizes.map(\.width).max() ?? 0,
-                              height: sizes.map(\.height).reduce(0, +) + gap * CGFloat(max(0, sizes.count - 1)))
-            let placement = anchor.placement
-            let origin = placement.position.axStackOrigin(
-                stackSize: pile, screen: anchor.screen,
-                xOffset: CGFloat(placement.xOffset), yOffset: CGFloat(placement.yOffset))
-
-            var y = origin.y
-            for (id, size) in zip(order, sizes) {
-                let x: CGFloat
-                switch placement.position {
-                case .topRight, .middleRight, .bottomRight:    x = origin.x + pile.width - size.width
-                case .topCenter, .middleCenter, .bottomCenter: x = origin.x + (pile.width - size.width) / 2
-                default:                                        x = origin.x
-                }
-                let topLeft = CGPoint(x: x, y: y)
-                y += size.height + gap
-
+            let origins = Self.slotOrigins(sizes: sizes, placement: anchor.placement, screen: anchor.screen)
+            for (index, id) in order.enumerated() {
+                let size = sizes[index], topLeft = origins[index]
                 guard let item = live[id] else {
                     if let slot = slots[id] { next.append(slot) }   // leaving: holds its place
                     continue
