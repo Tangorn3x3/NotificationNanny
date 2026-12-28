@@ -633,6 +633,7 @@ package final class NotificationRepositioner: ObservableObject {
     @discardableResult
     private func repositionVisibleWindows() -> Bool {
         guard placingFromSettings || ProcessInfo.processInfo.systemUptime >= sweepsHeldUntil else { return false }
+        guard !panelTakeover.isMoving else { return false }   // its onEnd sweeps
         guard sweepIfNotificationCenterAnswers() else { return false }
         let started = DispatchTime.now().uptimeNanoseconds
         sweepStarted = started
@@ -815,6 +816,7 @@ package final class NotificationRepositioner: ObservableObject {
     /// A live overlay or one holding its slot until `leavingUntil`, in system uptime.
     private struct PileSlot {
         let id: String
+        let element: AXUIElement
         var size: CGSize
         /// Seconds the overlay takes to leave: its outro plus the fade after it.
         var exit: Double
@@ -1714,6 +1716,7 @@ package final class NotificationRepositioner: ObservableObject {
     private func leavePile(_ id: String) -> Bool {
         guard let slot = customPiles.values.joined().first(where: { $0.id == id }) else { return false }
         customBannerManager.dismiss(key: overlayKey(id))
+        updateClearAll()
         let outro = max(0, slot.exit - Self.overlayFadeOut)
         holdSweeps(for: outro + CustomBannerManager.maxGlideDuration + 0.05)
         DispatchQueue.main.asyncAfter(deadline: .now() + outro) { [weak self] in self?.closeGap(of: id) }
@@ -1732,6 +1735,37 @@ package final class NotificationRepositioner: ObservableObject {
                                          width: slot.size.width, height: slot.size.height, glide: true)
             }
         }
+        updateClearAll()
+    }
+
+    /// Overlays on screen; slots still held by leaving ones are left out.
+    private var visibleSlots: [PileSlot] {
+        customPiles.values.joined().filter { customBannerManager.isActive(key: overlayKey($0.id)) }
+    }
+
+    /// Clear All sits next to a pile of two or more, on its free side.
+    private func updateClearAll() {
+        let slots = visibleSlots
+        guard slots.count > 1, let anchor = slots.first?.anchor, let settings else {
+            customBannerManager.hideClearAll()
+            return
+        }
+        let pile = slots.filter { $0.anchor == anchor }
+        let origins = Self.slotOrigins(sizes: pile.map(\.size), placement: anchor.placement, screen: anchor.screen)
+        let frames = zip(origins, pile).map { CGRect(origin: $0, size: $1.size) }
+        guard let first = frames.first else { return }
+        customBannerManager.showClearAll(pile: frames.dropFirst().reduce(first) { $0.union($1) },
+                                         above: anchor.placement.position.isBottom, screen: anchor.screen,
+                                         scale: CGFloat(settings.effectiveBannerScale(for: nil))) { [weak self] in
+            self?.clearVisibleBanners()
+        }
+    }
+
+    /// Closes what is on screen; banners already hidden stay in Notification Center.
+    private func clearVisibleBanners() {
+        let slots = visibleSlots
+        logger.log("Clear All — \(slots.count) banner(s)", tag: "Custom")
+        for slot in slots { closeInBackground(id: slot.id, element: slot.element, reason: "Clear All") }
     }
 
     /// Top left of each overlay, top to bottom, with the pile placed as one block.
@@ -1795,6 +1829,7 @@ package final class NotificationRepositioner: ObservableObject {
         for slot in customPiles.removeValue(forKey: windowKey) ?? [] {
             customBannerManager.dismiss(key: overlayKey(slot.id))
         }
+        updateClearAll()
     }
 
     /// Use the last settled native width; entrance and exit animations report transient widths.
@@ -1996,7 +2031,7 @@ package final class NotificationRepositioner: ObservableObject {
                 } else {
                     arrivals.append((id, item, topLeft, size))
                 }
-                next.append(PileSlot(id: id, size: size, exit: exit(item), leavingUntil: nil, anchor: anchor))
+                next.append(PileSlot(id: id, element: item.element, size: size, exit: exit(item), leavingUntil: nil, anchor: anchor))
             }
         }
         customPiles[windowKey] = next
@@ -2023,6 +2058,7 @@ package final class NotificationRepositioner: ObservableObject {
                             testGroup: arrival.item.testGroup, at: arrival.topLeft, size: arrival.size,
                             scale: scale(arrival.item), settings: settings)
         }
+        updateClearAll()
     }
 
     /// CustomBannerManager fades a panel out over 0.2 s after its outro.

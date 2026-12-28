@@ -76,6 +76,9 @@ final class NCPanelTakeover: ObservableObject {
     private var earlyShown = false
     private var earlyTimeout: DispatchWorkItem?
     private var clockChecking = false
+    /// Ours slides in or out while Notification Center animates and answers slowly; a synchronous
+    /// question to it then would stop our animation halfway.
+    var isMoving: Bool { earlyShown || goingHome != nil }
     private var clockScreen: NSScreen?
     private lazy var panel = CustomNCPanelController(takeover: self)
 
@@ -137,7 +140,7 @@ final class NCPanelTakeover: ObservableObject {
         }
         self.ncApp = ncApp
         evaluate(trigger: notification)
-        guard isActive else { return false }
+        guard isActive || isMoving else { return false }
         // The repositioner still forgets destroyed elements it was tracking.
         return notification != kAXUIElementDestroyedNotification as String
     }
@@ -174,20 +177,29 @@ final class NCPanelTakeover: ObservableObject {
         clockScreen = screen
         for delay in [0.05, 0.15, 0.3, 0.5, 0.8, 1.2, 1.6] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.clockSequence == sequence, !self.clockChecking, let app = self.ncApp else { return }
-                self.clockChecking = true
-                Self.checkQueue.async { [weak self] in
-                    let open = Self.isPanelOpen(app)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.clockChecking = false
-                        guard self.clockSequence == sequence else { return }
-                        if Self.timing {
-                            FileHandle.standardError.write(Data("[clock check] \(sequence) after \(delay)s open=\(open) active=\(self.isActive)\n".utf8))
-                        }
-                        if open, !self.isActive { self.begin() }
-                    }
+                guard let self, self.clockSequence == sequence else { return }
+                self.checkOpening(after: delay)
+            }
+        }
+    }
+
+    /// Ask off the main thread whether the panel opened, and take over if it did.
+    private func checkOpening(after delay: Double = 0) {
+        guard !clockChecking, let app = ncApp else { return }
+        clockChecking = true
+        let sequence = clockSequence
+        Self.checkQueue.async { [weak self] in
+            let open = Self.isPanelOpen(app)
+            let host = open ? Self.hostWindow(of: app) : nil
+            let origin = host?.point()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.clockChecking = false
+                guard self.clockSequence == sequence else { return }
+                if Self.timing {
+                    FileHandle.standardError.write(Data("[clock check] \(sequence) after \(delay)s open=\(open) active=\(self.isActive)\n".utf8))
                 }
+                if open, !self.isActive { self.begin(found: host, at: origin) }
             }
         }
     }
@@ -225,12 +237,14 @@ final class NCPanelTakeover: ObservableObject {
             guard let self, !self.isActive, !self.earlyShown else { return }
             self.snapshot = .empty
             self.widgets = []
+            // Banners were left alone while the panel seemed to be opening.
+            self.onEnd?()
         }
     }
 
     private func evaluate(trigger: String) {
         guard isActive else {
-            if isPanelOpen() { begin() }
+            if isMoving { checkOpening() } else if isPanelOpen() { begin() }
             return
         }
         keepInPlace()
@@ -284,8 +298,7 @@ final class NCPanelTakeover: ObservableObject {
         return value as? Bool
     }
 
-    private func hostWindow() -> AXUIElement? {
-        guard let ncApp else { return nil }
+    private nonisolated static func hostWindow(of ncApp: AXUIElement) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
               let windows = value as? [AXUIElement] else { return nil }
@@ -297,10 +310,11 @@ final class NCPanelTakeover: ObservableObject {
 
     // MARK: Lifecycle
 
-    private func begin() {
+    private func begin(found: AXUIElement? = nil, at foundOrigin: CGPoint? = nil) {
         // During a rapid reopen AXWindows can omit the closing host that is still parked. It is
         // already ours; reuse that exact element rather than mistaking a desktop widget for it.
-        guard let host = hostWindow() ?? goingHome?.window, let origin = host.point() else {
+        guard let host = found ?? ncApp.flatMap(Self.hostWindow(of:)) ?? goingHome?.window,
+              let origin = foundOrigin ?? host.point() else {
             if Self.timing { FileHandle.standardError.write(Data("[clock check] opening host unavailable\n".utf8)) }
             return
         }
@@ -319,12 +333,13 @@ final class NCPanelTakeover: ObservableObject {
         Self.openedAtForMarks = openedAt
         // Park before other work to prevent a visible native frame.
         desiredOrigin = CGPoint(x: origin.x, y: Self.parkedY)
-        keepInPlace(waiting: true)
+        keepInPlace(waiting: !earlyShown)
         options = readOptions()
         let screen = preferredScreen() ?? clockScreen ?? Self.screen(atAXPoint: origin) ?? NSScreen.main ?? NSScreen.screens[0]
         clockScreen = nil
         onBegin?()
-        refresh(now: true)
+        // An early panel is already sliding in with its last list; reading here would freeze it.
+        refresh(now: !earlyShown)
         // Keep the panel open while its position is dragged in Settings.
         router.otherWindows = { [weak self] in
             NSApp.windows.filter { $0.isVisible && $0.level == .normal && $0 !== self?.panel.window }
@@ -620,6 +635,9 @@ final class NCPanelTakeover: ObservableObject {
     private var dropSeenAt: Double?
     /// How long a loss must last before ours follows it.
     private static let dropConfirm: Double = 0.06
+    /// Longer while the panel opens: its list fills in gradually, and ours would flicker with it.
+    private static let openingDropConfirm: Double = 0.3
+    private static let openingTime: Double = 0.6
 
     /// Losses wait for a second read: Notification Center briefly drops rows, or the whole list,
     /// while it rebuilds its tree, and following that blanked ours for a frame.
@@ -639,12 +657,13 @@ final class NCPanelTakeover: ObservableObject {
         let entries = read.entries?.map(\.0)
         let next = entries.map(NCPanelSnapshot.build) ?? .empty
         if confirmingDrops, snapshot.drops(in: next) || footer.drops(in: read.footer) {
-            if let since = dropSeenAt, started - since >= Self.dropConfirm {
+            let confirm = started - openedAt < Self.openingTime ? Self.openingDropConfirm : Self.dropConfirm
+            if let since = dropSeenAt, started - since >= confirm {
                 if Self.timing { FileHandle.standardError.write(Data("[snapshot] loss confirmed\n".utf8)) }
             } else {
                 if dropSeenAt == nil {
                     dropSeenAt = started
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.dropConfirm + 0.02) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + confirm + 0.02) { [weak self] in
                         guard let self, self.isActive else { return }
                         self.refresh()
                     }
@@ -671,15 +690,24 @@ final class NCPanelTakeover: ObservableObject {
         }
     }
 
+    private static let pruneQueue = DispatchQueue(label: "com.notificationnanny.panel-prune", qos: .utility)
+    private var pruning = false
+
+    /// Closes off the main thread, one batch at a time.
     private func pruneHistoryIfNeeded(_ value: NCPanelSnapshot) {
-        guard pruneOldNotifications() else { return }
+        guard !pruning, pruneOldNotifications() else { return }
+        var old: [AXUIElement] = []
         let rowsByApp = Dictionary(grouping: value.sections.flatMap { $0.groups }.flatMap(\.rows),
                                    by: \.appName)
         for rows in rowsByApp.values where rows.count > 25 {
-            for row in rows.dropFirst(25) {
-                guard let element = rowElements[row.id] else { continue }
-                _ = element.performCustomAction(namedAnyOf: NCActionNames.close.union(NCActionNames.clearAll))
-            }
+            old += rows.dropFirst(25).compactMap { rowElements[$0.id] }
+        }
+        guard !old.isEmpty else { return }
+        pruning = true
+        let names = NCActionNames.close.union(NCActionNames.clearAll)
+        Self.pruneQueue.async { [weak self] in
+            for element in old { element.performCustomAction(namedAnyOf: names) }
+            DispatchQueue.main.async { self?.pruning = false }
         }
     }
 

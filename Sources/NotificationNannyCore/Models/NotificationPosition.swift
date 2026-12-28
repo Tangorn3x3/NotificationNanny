@@ -9,6 +9,13 @@ package enum NotificationPosition: String, CaseIterable, Identifiable, Codable {
 
     package var id: String { rawValue }
 
+    var isBottom: Bool {
+        switch self {
+        case .bottomLeft, .bottomCenter, .bottomRight: return true
+        default: return false
+        }
+    }
+
     var label: String {
         switch self {
         case .topLeft:      return "Top Left"

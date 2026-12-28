@@ -247,6 +247,7 @@ struct CustomBannerView: View {
             // onHover only reports while the app is active, which it never is here.
             .activeHover { hovering in
                 withAnimation(.easeInOut(duration: 0.15)) { isHovered = hovering }
+                setCursorPushed(hovering)
             }
             .onDisappear { setCursorPushed(false) }
             .opacity(animOpacity)
@@ -293,6 +294,7 @@ struct CustomBannerView: View {
     private func setCursorPushed(_ pushed: Bool) {
         guard pushed != cursorPushed else { return }
         cursorPushed = pushed
+        BackgroundCursor.allow
         if pushed { NSCursor.pointingHand.push() } else { NSCursor.pop() }
     }
 
@@ -304,6 +306,38 @@ struct CustomBannerView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak controller] in
             controller?.dismissCompletion?()
         }
+    }
+}
+
+/// macOS ignores the cursor of an app that isn't active, leaving the text cursor of the window
+/// under a banner. Only this private window server setting lifts that; without it nothing changes.
+private enum BackgroundCursor {
+    static let allow: Void = {
+        typealias Connection = @convention(c) () -> Int32
+        typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        let process = UnsafeMutableRawPointer(bitPattern: -2)   // RTLD_DEFAULT
+        guard let connection = dlsym(process, "_CGSDefaultConnection"),
+              let setProperty = dlsym(process, "CGSSetConnectionProperty") else { return }
+        let id = unsafeBitCast(connection, to: Connection.self)()
+        _ = unsafeBitCast(setProperty, to: SetProperty.self)(id, id, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }()
+}
+
+/// Closes every banner on screen, like Clear All in Notification Center.
+private struct ClearAllButton: View {
+    let scale: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(SystemStrings.clearAll)
+                .font(.system(size: CustomBannerView.Metrics.fontSize * scale))
+                .padding(.horizontal, 12 * scale)
+                .frame(height: 24 * scale)
+                .background(BannerGlass(shape: Capsule(), cornerRadius: 12 * scale, scale: scale))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -811,6 +845,7 @@ struct MenuAnchorView: NSViewRepresentable {
 enum SystemStrings {
     private static let bundle = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")
     static let options = bundle?.localizedString(forKey: "Options", value: "Options", table: "Localizable") ?? "Options"
+    static let clearAll = bundle?.localizedString(forKey: "Clear All", value: "Clear All", table: "Localizable") ?? "Clear All"
     static let showLess = bundle?.localizedString(forKey: "Show less", value: "Show less", table: "Localizable") ?? "Show less"
 }
 
@@ -990,7 +1025,57 @@ final class CustomBannerManager {
 
     func dismissAll() {
         for key in Array(active.keys) { dismiss(key: key) }
+        hideClearAll()
     }
+
+    // MARK: Clear All
+
+    private var clearAllPanel: NSPanel?
+    private var clearAllFrame: NSRect?
+
+    /// Show or move the button beside a pile, given in AX coordinates.
+    func showClearAll(pile: CGRect, above: Bool, screen: NSScreen, scale: CGFloat, action: @escaping () -> Void) {
+        let hosting = FirstClickHostingView(rootView: ClearAllButton(scale: scale, action: action))
+        let size = hosting.fittingSize
+        let y = above ? pile.minY - Self.clearAllGap - size.height : pile.maxY + Self.clearAllGap
+        var frame = Self.axRect(axOrigin: CGPoint(x: pile.midX - size.width / 2, y: y), size: size)
+        // A pile can be taller than the screen; the button stays reachable over its last banner.
+        frame.origin.y = min(max(frame.minY, screen.visibleFrame.minY + Self.clearAllGap),
+                             screen.visibleFrame.maxY - Self.clearAllGap - size.height)
+        guard clearAllFrame != frame else { return }
+        clearAllFrame = frame
+        if let panel = clearAllPanel {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = Self.glideDuration
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(frame, display: false)
+            }
+            return
+        }
+        hosting.frame = CGRect(origin: .zero, size: size)
+        let panel = makePanel(frame: frame, contentView: hosting)
+        clearAllPanel = panel
+        panel.alphaValue = 0
+        panel.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Self.glideDuration
+            panel.animator().alphaValue = 1
+        }
+    }
+
+    func hideClearAll() {
+        guard let panel = clearAllPanel else { return }
+        clearAllPanel = nil
+        clearAllFrame = nil
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            panel.animator().alphaValue = 0
+        } completionHandler: {
+            panel.orderOut(nil)
+        }
+    }
+
+    private static let clearAllGap: CGFloat = 8
 
     func isActive(key: CFHashCode) -> Bool { active[key] != nil }
 
