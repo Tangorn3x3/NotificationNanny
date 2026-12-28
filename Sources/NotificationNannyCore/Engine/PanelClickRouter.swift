@@ -10,6 +10,8 @@ final class PanelClickRouter {
     private weak var window: NSWindow?
     /// Also intercept Settings clicks so dragging placement does not close Notification Center.
     var otherWindows: () -> [NSWindow] = { [] }
+    /// A press outside our windows, which usually closes Notification Center.
+    var onOutsidePress: () -> Void = {}
     /// Keep a drag and its release with the window where the press began.
     private weak var target: NSWindow?
     /// For a window other than our panel, the view the click went to.
@@ -69,7 +71,10 @@ final class PanelClickRouter {
         let isDown = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
         let isUp = type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp
         if isDown { target = Self.window(at: point, among: [panel] + otherWindows()) }
-        guard let window = target else { return false }
+        guard let window = target else {
+            if isDown { onOutsidePress() }
+            return false
+        }
         if isUp { target = nil }
 
         let inWindow = NSPoint(x: point.x - window.frame.minX, y: point.y - window.frame.minY)

@@ -1729,7 +1729,8 @@ package final class NotificationRepositioner: ObservableObject {
             let left = slots.filter { $0.id != id }
             customPiles[key] = left
             let pile = left.filter { $0.anchor == anchor }
-            let origins = Self.slotOrigins(sizes: pile.map(\.size), placement: anchor.placement, screen: anchor.screen)
+            let origins = Self.slotOrigins(sizes: pile.map(\.size), placement: anchor.placement, screen: anchor.screen,
+                                           topRoom: clearAllRoom)
             for (slot, origin) in zip(pile, origins) {
                 customBannerManager.move(key: overlayKey(slot.id), axTopLeft: origin,
                                          width: slot.size.width, height: slot.size.height, glide: true)
@@ -1743,20 +1744,21 @@ package final class NotificationRepositioner: ObservableObject {
         customPiles.values.joined().filter { customBannerManager.isActive(key: overlayKey($0.id)) }
     }
 
-    /// Clear All sits next to a pile of two or more, on its free side.
+    private var clearAllScale: CGFloat { CGFloat(settings?.effectiveBannerScale(for: nil) ?? 1) }
+    private var clearAllRoom: CGFloat { CustomBannerManager.clearAllRoom(scale: clearAllScale) }
+
+    /// Clear All sits above a pile of two or more: that edge stays put while banners close, so the
+    /// button never slides away and leaves a banner under the pointer.
     private func updateClearAll() {
         let slots = visibleSlots
-        guard slots.count > 1, let anchor = slots.first?.anchor, let settings else {
+        guard let anchor = slots.first(where: { slot in slots.filter { $0.anchor == slot.anchor }.count > 1 })?.anchor else {
             customBannerManager.hideClearAll()
             return
         }
         let pile = slots.filter { $0.anchor == anchor }
-        let origins = Self.slotOrigins(sizes: pile.map(\.size), placement: anchor.placement, screen: anchor.screen)
-        let frames = zip(origins, pile).map { CGRect(origin: $0, size: $1.size) }
-        guard let first = frames.first else { return }
-        customBannerManager.showClearAll(pile: frames.dropFirst().reduce(first) { $0.union($1) },
-                                         above: anchor.placement.position.isBottom, screen: anchor.screen,
-                                         scale: CGFloat(settings.effectiveBannerScale(for: nil))) { [weak self] in
+        let origins = Self.slotOrigins(sizes: pile.map(\.size), placement: anchor.placement, screen: anchor.screen,
+                                       topRoom: clearAllRoom)
+        customBannerManager.showClearAll(over: CGRect(origin: origins[0], size: pile[0].size), scale: clearAllScale) { [weak self] in
             self?.clearVisibleBanners()
         }
     }
@@ -1768,14 +1770,19 @@ package final class NotificationRepositioner: ObservableObject {
         for slot in slots { closeInBackground(id: slot.id, element: slot.element, reason: "Clear All") }
     }
 
-    /// Top left of each overlay, top to bottom, with the pile placed as one block.
-    static func slotOrigins(sizes: [CGSize], placement: ScreenPlacement, screen: NSScreen) -> [CGPoint] {
+    /// Top left of each overlay, top to bottom, with the pile placed as one block. Two or more
+    /// leave `topRoom` below the menu bar for Clear All.
+    static func slotOrigins(sizes: [CGSize], placement: ScreenPlacement, screen: NSScreen,
+                            topRoom: CGFloat = 0) -> [CGPoint] {
         let pile = CGSize(width: sizes.map(\.width).max() ?? 0,
                           height: sizes.map(\.height).reduce(0, +) + pileGap * CGFloat(max(0, sizes.count - 1)))
         let origin = placement.position.axStackOrigin(
             stackSize: pile, screen: screen,
             xOffset: CGFloat(placement.xOffset), yOffset: CGFloat(placement.yOffset))
         var y = origin.y
+        if sizes.count > 1 {
+            y = max(y, (NSScreen.screens.first?.frame.height ?? 0) - screen.visibleFrame.maxY + topRoom)
+        }
         return sizes.map { size in
             let x: CGFloat
             switch placement.position {
@@ -2013,7 +2020,8 @@ package final class NotificationRepositioner: ObservableObject {
         var arrivals: [(id: String, item: Item, topLeft: CGPoint, size: CGSize)] = []
         for (anchor, order) in piles {
             let sizes = order.map(size(of:))
-            let origins = Self.slotOrigins(sizes: sizes, placement: anchor.placement, screen: anchor.screen)
+            let origins = Self.slotOrigins(sizes: sizes, placement: anchor.placement, screen: anchor.screen,
+                                           topRoom: clearAllRoom)
             for (index, id) in order.enumerated() {
                 let size = sizes[index], topLeft = origins[index]
                 guard let item = live[id] else {

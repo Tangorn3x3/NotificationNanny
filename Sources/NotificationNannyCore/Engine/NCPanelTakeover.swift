@@ -344,6 +344,15 @@ final class NCPanelTakeover: ObservableObject {
         router.otherWindows = { [weak self] in
             NSApp.windows.filter { $0.isVisible && $0.level == .normal && $0 !== self?.panel.window }
         }
+        // macOS sends no event when the panel closes; ask soon after a click that may close it.
+        router.onOutsidePress = { [weak self] in
+            for delay in [0.05, 0.1, 0.15, 0.2] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    guard let self, self.isActive else { return }
+                    self.check(trigger: "click")
+                }
+            }
+        }
         guard router.start(for: panel.window) else {
             // Without the router the first click on our panel would close the real one.
             logger.log("Custom Notification Center needs an event tap, which macOS refused — showing the real one",

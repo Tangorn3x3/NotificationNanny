@@ -313,7 +313,7 @@ struct CustomNCPanelView: View {
         let height = max(listHeight, min(menuBottom, maxHeight), 1)
         return ZStack(alignment: .topLeading) {
             list(o)
-                .modifier(PanelMotion(shown: presentation.shown, animation: o.animation, side: o.side))
+                .modifier(PanelMotion(shown: presentation.shown, animation: o.animation, side: o.side, width: width))
             if let menu = takeover.menu {
                 menuLayer(menu, width: width, height: height)
             }
@@ -468,9 +468,23 @@ private struct PanelMotion: ViewModifier {
     let shown: Bool
     let animation: BannerAnimation
     let side: NCPanelSide
+    let width: CGFloat
+
+    /// A banner stops partway and fades; the panel has no such fade, so it would freeze there and
+    /// vanish. The default slide leaves the screen instead, and other opaque ones fade.
+    private var hidden: BannerAnimation.Transform {
+        var t = animation.hidden
+        if animation == .default, side != .center { t.x = width } else { t.opacity = 0 }
+        return t
+    }
+
+    private var motion: Animation {
+        guard animation == .default else { return shown ? animation.intro : animation.outro }
+        return shown ? .spring(response: 0.4, dampingFraction: 1) : .easeIn(duration: 0.25)
+    }
 
     func body(content: Content) -> some View {
-        let t = shown ? BannerAnimation.Transform() : animation.hidden
+        let t = shown ? BannerAnimation.Transform() : hidden
         // Mirror motion at the left edge; centered panels enter from above with a fade.
         var x = t.x, y = t.y, opacity = t.opacity
         switch side {
@@ -485,7 +499,7 @@ private struct PanelMotion: ViewModifier {
             .scaleEffect(t.scale, anchor: anchor)
             .rotationEffect(.degrees(side == .left ? -t.rotation : t.rotation))
             .offset(x: x, y: y)
-            .animation(shown ? animation.intro : animation.outro, value: shown)
+            .animation(motion, value: shown)
     }
 }
 

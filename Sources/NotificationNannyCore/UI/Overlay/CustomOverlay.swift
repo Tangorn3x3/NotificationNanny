@@ -333,8 +333,8 @@ private struct ClearAllButton: View {
             Text(SystemStrings.clearAll)
                 .font(.system(size: CustomBannerView.Metrics.fontSize * scale))
                 .padding(.horizontal, 12 * scale)
-                .frame(height: 24 * scale)
-                .background(BannerGlass(shape: Capsule(), cornerRadius: 12 * scale, scale: scale))
+                .frame(height: CustomBannerManager.clearAllHeight * scale)
+                .background(BannerGlass(shape: Capsule(), cornerRadius: CustomBannerManager.clearAllHeight / 2 * scale, scale: scale))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1033,15 +1033,12 @@ final class CustomBannerManager {
     private var clearAllPanel: NSPanel?
     private var clearAllFrame: NSRect?
 
-    /// Show or move the button beside a pile, given in AX coordinates.
-    func showClearAll(pile: CGRect, above: Bool, screen: NSScreen, scale: CGFloat, action: @escaping () -> Void) {
+    /// Show or move the button above a pile's first banner, given in AX coordinates.
+    func showClearAll(over banner: CGRect, scale: CGFloat, action: @escaping () -> Void) {
         let hosting = FirstClickHostingView(rootView: ClearAllButton(scale: scale, action: action))
         let size = hosting.fittingSize
-        let y = above ? pile.minY - Self.clearAllGap - size.height : pile.maxY + Self.clearAllGap
-        var frame = Self.axRect(axOrigin: CGPoint(x: pile.midX - size.width / 2, y: y), size: size)
-        // A pile can be taller than the screen; the button stays reachable over its last banner.
-        frame.origin.y = min(max(frame.minY, screen.visibleFrame.minY + Self.clearAllGap),
-                             screen.visibleFrame.maxY - Self.clearAllGap - size.height)
+        let origin = CGPoint(x: banner.midX - size.width / 2, y: banner.minY - Self.clearAllGap - size.height)
+        let frame = Self.axRect(axOrigin: origin, size: size)
         guard clearAllFrame != frame else { return }
         clearAllFrame = frame
         if let panel = clearAllPanel {
@@ -1076,6 +1073,9 @@ final class CustomBannerManager {
     }
 
     private static let clearAllGap: CGFloat = 8
+    fileprivate static let clearAllHeight: CGFloat = 24
+    /// Space the button takes above a pile, with a gap on both sides.
+    static func clearAllRoom(scale: CGFloat) -> CGFloat { (clearAllHeight * scale).rounded(.up) + clearAllGap * 2 }
 
     func isActive(key: CFHashCode) -> Bool { active[key] != nil }
 

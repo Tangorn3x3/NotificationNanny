@@ -16,6 +16,18 @@ struct PileSlotTests {
         #expect(after[1] == before[1])
         #expect(before[2].y - after[1].y == b.height + 8)
     }
+
+    @Test func aPileLeavesRoomForClearAll_aSingleBannerDoesNot() throws {
+        let screen = try #require(NSScreen.main)
+        let top = ScreenPlacement(position: .topCenter, xOffset: 0, yOffset: 0)
+        let size = CGSize(width: 344, height: 58)
+        let menuBar = (NSScreen.screens.first?.frame.height ?? 0) - screen.visibleFrame.maxY
+        let pile = NotificationRepositioner.slotOrigins(sizes: [size, size], placement: top, screen: screen, topRoom: 40)
+        #expect(pile[0].y >= menuBar + 40)
+        #expect(pile[1].y - pile[0].y == size.height + 8)
+        #expect(NotificationRepositioner.slotOrigins(sizes: [size], placement: top, screen: screen, topRoom: 40)
+                == NotificationRepositioner.slotOrigins(sizes: [size], placement: top, screen: screen))
+    }
 }
 
 @Suite("Banner pile geometry") @MainActor
