@@ -334,6 +334,7 @@ package final class NotificationRepositioner: ObservableObject {
             // Sweep current windows because layout events can target the app element.
             // Invalidate window name caches because successive banners reuse one host.
             resolver.invalidateAll()
+            learnBannerHost(from: element)
             axLog.debug("handleAXEvent: layoutChanged — scheduling sweep")
             trackLayoutChange()
             return
@@ -629,6 +630,44 @@ package final class NotificationRepositioner: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
     }
 
+    /// The banners' window. Parked off every screen it stays on the desktop it was parked on, and
+    /// AXWindows lists only the current desktop's windows, but the element itself keeps answering.
+    private var bannerHost: AXUIElement?
+    private var loggedUnlistedHost = false
+
+    private func notificationWindows() -> [AXUIElement]? {
+        guard let ncApp else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
+              let listed = value as? [AXUIElement] else { return nil }
+        let result = Self.windows(listed: listed, remembered: bannerHost, isHost: Self.isBannerHost)
+        bannerHost = result.host
+        let unlisted = result.windows.count > listed.count
+        if unlisted, !loggedUnlistedHost {
+            logger.log("Banner window is on another desktop — reading it directly", tag: "AX")
+        }
+        loggedUnlistedHost = unlisted
+        return result.windows
+    }
+
+    /// Adds the remembered host when the list lacks one; a host that no longer answers is forgotten.
+    static func windows(listed: [AXUIElement], remembered: AXUIElement?,
+                        isHost: (AXUIElement) -> Bool) -> (windows: [AXUIElement], host: AXUIElement?) {
+        if let host = listed.first(where: isHost) { return (listed, host) }
+        guard let remembered, isHost(remembered) else { return (listed, nil) }
+        return (listed + [remembered], remembered)
+    }
+
+    private static func isBannerHost(_ window: AXUIElement) -> Bool {
+        window.stringAttribute(kAXSubroleAttribute as String) == "AXSystemDialog"
+    }
+
+    /// After a start on another desktop the list never had the host; an event can still lead to it.
+    private func learnBannerHost(from element: AXUIElement) {
+        guard bannerHost == nil else { return }
+        bannerHost = [element, Self.window(of: element)].compactMap { $0 }.first(where: Self.isBannerHost)
+    }
+
     /// Returns whether any window had something to place.
     @discardableResult
     private func repositionVisibleWindows() -> Bool {
@@ -647,13 +686,7 @@ package final class NotificationRepositioner: ObservableObject {
                 logger.log("Notification Center slow to answer — a sweep took \(String(format: "%.1f", ms / 1000))s", level: .warn, tag: "AX")
             }
         }
-        guard let ncApp else {
-            log.debug("repositionVisibleWindows: ncApp is nil, skipping")
-            return false
-        }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else {
+        guard let windows = notificationWindows() else {
             log.debug("repositionVisibleWindows: failed to get windows from ncApp")
             return false
         }
@@ -735,10 +768,7 @@ package final class NotificationRepositioner: ObservableObject {
     }
 
     private func stackIndex(for window: AXUIElement, baseTarget: RepositionTarget) -> Int {
-        guard let ncApp else { return 0 }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return 0 }
+        guard let windows = notificationWindows() else { return 0 }
         var count = 0
         for other in windows {
             guard !CFEqual(other, window) else { break }
@@ -867,6 +897,12 @@ package final class NotificationRepositioner: ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in Task { @MainActor [weak self] in self?.handleSystemWake() } }
 
+        // The banner window may become listed, or stop being listed, without any AX event.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in Task { @MainActor [weak self] in self?.repositionVisibleWindows() } }
+
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
@@ -909,10 +945,7 @@ package final class NotificationRepositioner: ObservableObject {
         guard settings?.holdWhileAsleep == true else { return }
         isDisplaySleeping = true
         logger.log("Display sleeping — holding banners", tag: "System")
-        guard let ncApp else { return }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return }
+        guard let windows = notificationWindows() else { return }
         var parkedBanners = 0
         var skippedWidgets = 0
         for window in windows {
@@ -958,10 +991,7 @@ package final class NotificationRepositioner: ObservableObject {
     private static let wakeRestartDelay: Double = 2
 
     private func bannersUpCount() -> Int {
-        guard let ncApp else { return 0 }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return 0 }
+        guard let windows = notificationWindows() else { return 0 }
         return windows.reduce(0) { $0 + resolver.findBannerElements(in: $1).count }
     }
 
@@ -991,10 +1021,7 @@ package final class NotificationRepositioner: ObservableObject {
     /// visible.
     package func prepareForQuit() {
         panelTakeover.releaseForQuit()
-        guard let ncApp else { return }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return }
+        guard let windows = notificationWindows() else { return }
         let screens = Self.axScreenFrames
         for window in windows where !isProtectedWidget(window) {
             guard let p = window.point(), let size = window.size(),
@@ -1053,13 +1080,11 @@ package final class NotificationRepositioner: ObservableObject {
 
     package func dumpBannerDiagnostics() {
         logger.log("════ AX dump start ════", tag: "Debug")
-        guard let ncApp else {
+        guard ncApp != nil else {
             logger.log("No NC handle — not observing (grant Accessibility?)", level: .warn, tag: "Debug")
             return
         }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else {
+        guard let windows = notificationWindows() else {
             logger.log("Could not read NC windows", level: .warn, tag: "Debug")
             return
         }
@@ -1689,10 +1714,7 @@ package final class NotificationRepositioner: ObservableObject {
 
     /// Close a banner or clear its collapsed stack without moving the shared host.
     private func closeBanner(id: String, reason: String) {
-        guard let ncApp else { return }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return }
+        guard let windows = notificationWindows() else { return }
         for window in windows {
             for banner in resolver.findBannerElements(in: window) where banner.identifier == id {
                 // Collapsed stacks offer Clear All instead of Close; accept every system
@@ -2170,10 +2192,7 @@ package final class NotificationRepositioner: ObservableObject {
     private var bannerReplyTimer: Timer?
 
     private func bannerElement(id: String) -> AXUIElement? {
-        guard let ncApp else { return nil }
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ncApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return nil }
+        guard let windows = notificationWindows() else { return nil }
         for window in windows {
             if let found = resolver.findBannerElements(in: window).first(where: { $0.identifier == id }) { return found }
         }

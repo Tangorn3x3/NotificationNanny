@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Testing
 @testable import NotificationNannyCore
@@ -43,5 +44,41 @@ struct ParkedWindowHomeTests {
 
     @Test func disconnectedScreen_backToMain() {
         #expect(home(CGPoint(x: -1800, y: 50), small, [builtIn]) == .zero)
+    }
+
+    // MARK: Host on another desktop
+
+    private let host = AXUIElementCreateApplication(1)
+    private let widget = AXUIElementCreateApplication(2)
+
+    private func windows(_ listed: [AXUIElement], remembered: AXUIElement?,
+                         hosts: [AXUIElement]) -> (windows: [AXUIElement], host: AXUIElement?) {
+        NotificationRepositioner.windows(listed: listed, remembered: remembered) { w in
+            hosts.contains { CFEqual($0, w) }
+        }
+    }
+
+    @Test func listedHost_isRememberedAndNotDoubled() {
+        let result = windows([widget, host], remembered: host, hosts: [host])
+        #expect(result.windows == [widget, host])
+        #expect(result.host == host)
+    }
+
+    @Test func unlistedHost_isStillRead() {
+        #expect(windows([], remembered: host, hosts: [host]).windows == [host])
+        #expect(windows([widget], remembered: host, hosts: [host]).windows == [widget, host])
+    }
+
+    @Test func recreatedHost_replacesTheOldOne() {
+        let new = AXUIElementCreateApplication(3)
+        let result = windows([new], remembered: host, hosts: [host, new])
+        #expect(result.windows == [new])
+        #expect(result.host == new)
+    }
+
+    @Test func hostThatStoppedAnswering_isForgotten() {
+        let result = windows([widget], remembered: host, hosts: [])
+        #expect(result.windows == [widget])
+        #expect(result.host == nil)
     }
 }
